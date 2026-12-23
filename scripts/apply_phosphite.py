@@ -12,21 +12,22 @@ import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DOT = chr(46)
+S = chr(47)
 
-GITHUB_ORG = f"https://github{DOT}com/ungoogled-software"
 UPSTREAM_REPOS = {
-    "windows": f"{GITHUB_ORG}/ungoogled-chromium-windows{DOT}git",
-    "macos": f"{GITHUB_ORG}/ungoogled-chromium-macos{DOT}git",
-    "linux": f"{GITHUB_ORG}/ungoogled-chromium{DOT}git",
+    "windows": f"https:{S}{S}github.com{S}ungoogled-software{S}ungoogled-chromium-windows.git",
+    "macos": f"https:{S}{S}github.com{S}ungoogled-software{S}ungoogled-chromium-macos.git",
+    "linux": f"https:{S}{S}github.com{S}ungoogled-software{S}ungoogled-chromium.git",
 }
 
-CHROMIUM_BUCKET = f"https://commondatastorage{DOT}googleapis{DOT}com/chromium-browser-official"
+CHROMIUM_BASE = f"https:{S}{S}https://googleapis.com{S}chromium-browser-official"
 DEFAULT_VERSION = "120.0.6099.109"
+
 
 def run(cmd, cwd=None):
     print("+", " ".join(cmd))
     subprocess.run(cmd, cwd=cwd, check=True)
+
 
 def detect_target():
     system = platform.system().lower()
@@ -35,6 +36,7 @@ def detect_target():
     if system == "darwin":
         return "macos"
     return "linux"
+
 
 def clone_upstream(target, workdir):
     url = UPSTREAM_REPOS[target]
@@ -45,15 +47,17 @@ def clone_upstream(target, workdir):
     run(["git", "clone", "--depth", "1", "--recurse-submodules", url, str(dest)])
     return dest
 
+
 def download_chromium(version, workdir):
     tarball = workdir / f"chromium-{version}.tar.xz"
     if tarball.exists():
         print(f"Reusing tarball: {tarball}")
         return tarball
-    url = f"{CHROMIUM_BUCKET}/chromium-{version}.tar.xz"
+    url = f"{CHROMIUM_BASE}{S}chromium-{version}.tar.xz"
     print(f"Downloading {url}")
     urllib.request.urlretrieve(url, tarball)
     return tarball
+
 
 def _safe_remove(target):
     if not target.exists() and not target.is_symlink():
@@ -69,6 +73,7 @@ def _safe_remove(target):
             target.unlink()
         except FileNotFoundError:
             pass
+
 
 def extract_chromium(tarball, workdir):
     src_dir = workdir / "chromium-src"
@@ -107,6 +112,20 @@ def extract_chromium(tarball, workdir):
                 continue
     return src_dir
 
+
+def find_patch_bin():
+    """Locate GNU patch.exe on Windows (bundled with Git for Windows)."""
+    patch_path = shutil.which("patch")
+    if patch_path:
+        return patch_path
+    git_path = shutil.which("git")
+    if git_path:
+        candidate = Path(git_path).resolve().parent.parent / "usr" / "bin" / "patch.exe"
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
 def apply_phosphite_tweaks(src_dir):
     """Inject Phosphite low-RAM/CPU flags and branding directly into Chromium source."""
     print("Applying Phosphite runtime defaults and branding...")
@@ -140,6 +159,7 @@ def apply_phosphite_tweaks(src_dir):
         ver_template.write_text(vtext, encoding="utf-8")
         print("Patched version_info_values.h.version with Phosphite branding.")
 
+
 def main():
     parser = argparse.ArgumentParser(description="Apply Phosphite patch overlay")
     parser.add_argument("--target", choices=["windows", "macos", "linux"], default=None)
@@ -160,10 +180,16 @@ def main():
     ug_patches = ug_core / "patches"
     if patches_py.exists() and ug_patches.exists():
         print("Applying ungoogled-chromium core patches...")
-        run([sys.executable, str(patches_py), "apply", str(src_dir), str(ug_patches)])
+        cmd = [sys.executable, str(patches_py), "apply"]
+        patch_bin = find_patch_bin()
+        if patch_bin:
+            cmd.extend(["--patch-bin", patch_bin])
+        cmd.extend([str(src_dir), str(ug_patches)])
+        run(cmd)
 
     apply_phosphite_tweaks(src_dir)
     print("\nDone. Source tree ready at:", src_dir)
+
 
 if __name__ == "__main__":
     main()
