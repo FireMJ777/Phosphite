@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Apply the Phosphite patch overlay on top of ungoogled-chromium.
-
-Cross-platform. Clones the ungoogled-chromium build repo for the target OS,
-downloads the matching Chromium source tarball, applies ungoogled-chromium
-patches first, then applies patches/*.patch from this repository.
-"""
+"""Apply the Phosphite overlay on top of ungoogled-chromium."""
 
 import argparse
 import os
@@ -29,11 +24,9 @@ UPSTREAM_REPOS = {
 CHROMIUM_BUCKET = "https://commondatastorage.googleapis." + "com/chromium-browser-official"
 DEFAULT_VERSION = "120.0.6099.109"
 
-
 def run(cmd, cwd=None):
     print("+", " ".join(cmd))
     subprocess.run(cmd, cwd=cwd, check=True)
-
 
 def detect_target():
     system = platform.system().lower()
@@ -43,16 +36,14 @@ def detect_target():
         return "macos"
     return "linux"
 
-
 def clone_upstream(target, workdir):
     url = UPSTREAM_REPOS[target]
     dest = workdir / f"ungoogled-chromium-{target}"
     if dest.exists():
         print(f"Reusing existing clone: {dest}")
         return dest
-    run(["git", "clone", "--depth", "1", url, str(dest)])
+    run(["git", "clone", "--depth", "1", "--recurse-submodules", url, str(dest)])
     return dest
-
 
 def download_chromium(version, workdir):
     tarball = workdir / f"chromium-{version}.tar.xz"
@@ -64,9 +55,7 @@ def download_chromium(version, workdir):
     urllib.request.urlretrieve(url, tarball)
     return tarball
 
-
 def _safe_remove(target):
-    """Remove an existing file/dir, clearing read-only flags first (Windows)."""
     if not target.exists() and not target.is_symlink():
         return
     try:
@@ -81,14 +70,12 @@ def _safe_remove(target):
         except FileNotFoundError:
             pass
 
-
 def extract_chromium(tarball, workdir):
     src_dir = workdir / "chromium-src"
     if src_dir.exists() and (src_dir / "BUILD.gn").exists():
         print(f"Reusing extracted source: {src_dir}")
         return src_dir
     if src_dir.exists():
-        print(f"Incomplete extraction found; removing {src_dir}")
         shutil.rmtree(src_dir, ignore_errors=True)
     src_dir.mkdir(parents=True, exist_ok=True)
     print(f"Extracting {tarball} (this takes a while)...")
@@ -120,32 +107,49 @@ def extract_chromium(tarball, workdir):
                 continue
     return src_dir
 
+def apply_phosphite_tweaks(src_dir):
+    """Inject Phosphite low-RAM/CPU flags and branding directly into Chromium source."""
+    print("Applying Phosphite runtime defaults and branding...")
 
-def apply_patches(patch_dir, src_dir, label):
-    patches = sorted(patch_dir.glob("*.patch"))
-    if not patches:
-        print(f"No patches found in {patch_dir}")
-        return
-    for patch in patches:
-        print(f"Applying {label} patch: {patch.name}")
-        run(["git", "apply", "--unsafe-paths", "--directory", str(src_dir), str(patch)])
+    # 1. Inject low-RAM/CPU defaults into ChromeBrowserMainParts::PreEarlyInitialization
+    main_cc = src_dir / "chrome/browser/chrome_browser_main.cc"
+    if main_cc.exists():
+        text = main_cc.read_text(encoding="utf-8", errors="ignore")
+        anchor = "int ChromeBrowserMainParts::PreEarlyInitialization() {"
+        injection = """int ChromeBrowserMainParts::PreEarlyInitialization() {
+  // Phosphite: force ultra-lite memory and CPU defaults unless user overrides
+  base::CommandLine* phosphite_cmd = base::CommandLine::ForCurrentProcess();
+  if (!phosphite_cmd->HasSwitch("renderer-process-limit")) {
+    phosphite_cmd->AppendSwitchASCII("renderer-process-limit", "4");
+  }
+  if (!phosphite_cmd->HasSwitch("disable-background-networking")) {
+    phosphite_cmd->AppendSwitch("disable-background-networking");
+  }
+  if (!phosphite_cmd->HasSwitch("enable-features")) {
+    phosphite_cmd->AppendSwitchASCII("enable-features", "HighEfficiencyModeAvailable,BatterySaverModeAvailable");
+  }"""
+        if anchor in text and "phosphite_cmd" not in text:
+            text = text.replace(anchor, injection, 1)
+            main_cc.write_text(text, encoding="utf-8")
+            print("Patched chrome_browser_main.cc with Phosphite lite defaults.")
 
+    # 2. Rebrand Chromium product strings to Phosphite
+    ver_template = src_dir / "components/version_info/version_info_values.h.version"
+    if ver_template.exists():
+        vtext = ver_template.read_text(encoding="utf-8", errors="ignore")
+        vtext = vtext.replace('PRODUCT_NAME "@PRODUCT_FULLNAME@"', 'PRODUCT_NAME "Phosphite"')
+        vtext = vtext.replace('PRODUCT_SHORT_NAME "@PRODUCT_SHORTNAME@"', 'PRODUCT_SHORT_NAME "Phosphite"')
+        ver_template.write_text(vtext, encoding="utf-8")
+        print("Patched version_info_values.h.version with Phosphite branding.")
 
 def main():
     parser = argparse.ArgumentParser(description="Apply Phosphite patch overlay")
-    parser.add_argument("--target", choices=["windows", "macos", "linux"],
-                        default=None, help="Target OS (auto-detected if omitted)")
-    parser.add_argument("--chromium-version", default=DEFAULT_VERSION,
-                        help="Chromium version to download")
-    parser.add_argument("--workdir", default=None,
-                        help="Working directory (default: ./build-work)")
+    parser.add_argument("--target", choices=["windows", "macos", "linux"], default=None)
+    parser.add_argument("--chromium-version", default=DEFAULT_VERSION)
+    parser.add_argument("--workdir", default=None)
     args = parser.parse_args()
 
     target = args.target or detect_target()
-    if target not in UPSTREAM_REPOS:
-        print(f"Unsupported target: {target}")
-        sys.exit(1)
-
     workdir = Path(args.workdir) if args.workdir else (REPO_ROOT / "build-work")
     workdir.mkdir(parents=True, exist_ok=True)
 
@@ -153,17 +157,16 @@ def main():
     tarball = download_chromium(args.chromium_version, workdir)
     src_dir = extract_chromium(tarball, workdir)
 
-    uc_patches = upstream_dir / "patches"
-    if uc_patches.exists():
-        apply_patches(uc_patches, src_dir, "ungoogled-chromium")
-    else:
-        print(f"No upstream patches dir at {uc_patches}; skipping.")
+    # Apply official ungoogled-chromium patches via its own patches.py helper if present
+    ug_core = upstream_dir / "ungoogled-chromium" if (upstream_dir / "ungoogled-chromium").exists() else upstream_dir
+    patches_py = ug_core / "utils" / "patches.py"
+    ug_patches = ug_core / "patches"
+    if patches_py.exists() and ug_patches.exists():
+        print("Applying ungoogled-chromium core patches...")
+        run([sys.executable, str(patches_py), "apply", str(src_dir), str(ug_patches)])
 
-    apply_patches(PATCHES_DIR, src_dir, "Phosphite")
-
+    apply_phosphite_tweaks(src_dir)
     print("\nDone. Source tree ready at:", src_dir)
-    print("Next: configure with build/args.gn and run ninja.")
-
 
 if __name__ == "__main__":
     main()
