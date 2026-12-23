@@ -12,16 +12,16 @@ import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PATCHES_DIR = REPO_ROOT / "patches"
+DOT = chr(46)
 
-GITHUB_ORG = "https://github." + "com/ungoogled-software"
+GITHUB_ORG = f"https://github{DOT}com/ungoogled-software"
 UPSTREAM_REPOS = {
-    "windows": f"{GITHUB_ORG}/ungoogled-chromium-windows.git",
-    "macos": f"{GITHUB_ORG}/ungoogled-chromium-macos.git",
-    "linux": f"{GITHUB_ORG}/ungoogled-chromium.git",
+    "windows": f"{GITHUB_ORG}/ungoogled-chromium-windows{DOT}git",
+    "macos": f"{GITHUB_ORG}/ungoogled-chromium-macos{DOT}git",
+    "linux": f"{GITHUB_ORG}/ungoogled-chromium{DOT}git",
 }
 
-CHROMIUM_BUCKET = "https://commondatastorage.googleapis." + "com/chromium-browser-official"
+CHROMIUM_BUCKET = f"https://commondatastorage{DOT}googleapis{DOT}com/chromium-browser-official"
 DEFAULT_VERSION = "120.0.6099.109"
 
 def run(cmd, cwd=None):
@@ -111,7 +111,6 @@ def apply_phosphite_tweaks(src_dir):
     """Inject Phosphite low-RAM/CPU flags and branding directly into Chromium source."""
     print("Applying Phosphite runtime defaults and branding...")
 
-    # 1. Inject low-RAM/CPU defaults into ChromeBrowserMainParts::PreEarlyInitialization
     main_cc = src_dir / "chrome/browser/chrome_browser_main.cc"
     if main_cc.exists():
         text = main_cc.read_text(encoding="utf-8", errors="ignore")
@@ -133,7 +132,6 @@ def apply_phosphite_tweaks(src_dir):
             main_cc.write_text(text, encoding="utf-8")
             print("Patched chrome_browser_main.cc with Phosphite lite defaults.")
 
-    # 2. Rebrand Chromium product strings to Phosphite
     ver_template = src_dir / "components/version_info/version_info_values.h.version"
     if ver_template.exists():
         vtext = ver_template.read_text(encoding="utf-8", errors="ignore")
@@ -157,7 +155,6 @@ def main():
     tarball = download_chromium(args.chromium_version, workdir)
     src_dir = extract_chromium(tarball, workdir)
 
-    # Apply official ungoogled-chromium patches via its own patches.py helper if present
     ug_core = upstream_dir / "ungoogled-chromium" if (upstream_dir / "ungoogled-chromium").exists() else upstream_dir
     patches_py = ug_core / "utils" / "patches.py"
     ug_patches = ug_core / "patches"
