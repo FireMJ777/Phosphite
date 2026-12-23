@@ -70,15 +70,64 @@ def download_chromium(version, workdir):
     return tarball
 
 
+def _safe_remove(target):
+    """Remove an existing file/dir, clearing read-only flags first (Windows)."""
+    if not target.exists() and not target.is_symlink():
+        return
+    try:
+        os.chmod(target, 0o777)
+    except OSError:
+        pass
+    if target.is_dir() and not target.is_symlink():
+        shutil.rmtree(target, ignore_errors=True)
+    else:
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def extract_chromium(tarball, workdir):
     src_dir = workdir / "chromium-src"
-    if src_dir.exists():
+    # Reuse only if a previous extraction looks complete.
+    if src_dir.exists() and (src_dir / "BUILD.gn").exists():
         print(f"Reusing extracted source: {src_dir}")
         return src_dir
+    if src_dir.exists():
+        print(f"Incomplete extraction found; removing {src_dir}")
+        shutil.rmtree(src_dir, ignore_errors=True)
     src_dir.mkdir(parents=True, exist_ok=True)
     print(f"Extracting {tarball} (this takes a while)...")
     with tarfile.open(tarball, "r:xz") as tf:
-        tf.extractall(src_dir)
+        for member in tf.getmembers():
+            # Strip the top-level directory (e.g. chromium-120.0.6099.109/).
+            parts = member.name.split("/", 1)
+            if len(parts) < 2:
+                # Top-level entry itself.
+                if member.isdir():
+                    continue
+                rel = member.name
+            else:
+                rel = parts[1]
+            if not rel or rel in (".", ""):
+                continue
+            # Guard against path traversal.
+            if ".." in Path(rel).parts:
+                continue
+            target = src_dir / rel
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                member.name = rel
+                continue
+            # Handle case-insensitive duplicate files (Windows) and read-only files.
+            _safe_remove(target)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            member.name = rel
+            try:
+                tf.extract(member, src_dir, set_attrs=False)
+            except Exception as exc:
+                print(f"Warning: could not extract {rel}: {exc}")
+                continue
     return src_dir
 
 
