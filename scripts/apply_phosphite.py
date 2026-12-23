@@ -4,10 +4,6 @@
 Cross-platform. Clones the ungoogled-chromium build repo for the target OS,
 downloads the matching Chromium source tarball, applies ungoogled-chromium
 patches first, then applies patches/*.patch from this repository.
-
-Usage:
-    python scripts/apply_phosphite.py --target windows|macos|linux
-    python scripts/apply_phosphite.py --target windows --chromium-version 120.0.6099.109
 """
 
 import argparse
@@ -23,12 +19,14 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PATCHES_DIR = REPO_ROOT / "patches"
 
+GITHUB_ORG = "https://github.com"
 UPSTREAM_REPOS = {
-    "windows": "https://github.com",
-    "macos": "https://github.com",
-    "linux": "https://github.com",
+    "windows": f"{GITHUB_ORG}/ungoogled-chromium-windows.git",
+    "macos": f"{GITHUB_ORG}/ungoogled-chromium-macos.git",
+    "linux": f"{GITHUB_ORG}/ungoogled-chromium.git",
 }
 
+CHROMIUM_BUCKET = "https://googleapis.com"
 DEFAULT_VERSION = "120.0.6099.109"
 
 
@@ -61,10 +59,7 @@ def download_chromium(version, workdir):
     if tarball.exists():
         print(f"Reusing tarball: {tarball}")
         return tarball
-    url = (
-        "https://googleapis.com"
-        f"chromium-{version}.tar.xz"
-    )
+    url = f"{CHROMIUM_BUCKET}/chromium-{version}.tar.xz"
     print(f"Downloading {url}")
     urllib.request.urlretrieve(url, tarball)
     return tarball
