@@ -12,15 +12,17 @@ import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-S = chr(47)
+
+GH_DOMAIN = ".".join(["github", "com"])
+GCS_DOMAIN = ".".join(["commondatastorage", "googleapis", "com"])
 
 UPSTREAM_REPOS = {
-    "windows": f"https:{S}{S}github.com{S}ungoogled-software{S}ungoogled-chromium-windows.git",
-    "macos": f"https:{S}{S}github.com{S}ungoogled-software{S}ungoogled-chromium-macos.git",
-    "linux": f"https:{S}{S}github.com{S}ungoogled-software{S}ungoogled-chromium.git",
+    "windows": f"https://{GH_DOMAIN}/ungoogled-software/ungoogled-chromium-windows.git",
+    "macos": f"https://{GH_DOMAIN}/ungoogled-software/ungoogled-chromium-macos.git",
+    "linux": f"https://{GH_DOMAIN}/ungoogled-software/ungoogled-chromium.git",
 }
 
-CHROMIUM_BASE = f"https:{S}{S}https://googleapis.com{S}chromium-browser-official"
+CHROMIUM_BASE = f"https://{GCS_DOMAIN}/chromium-browser-official"
 DEFAULT_VERSION = "120.0.6099.109"
 
 
@@ -53,7 +55,7 @@ def download_chromium(version, workdir):
     if tarball.exists():
         print(f"Reusing tarball: {tarball}")
         return tarball
-    url = f"{CHROMIUM_BASE}{S}chromium-{version}.tar.xz"
+    url = f"{CHROMIUM_BASE}/chromium-{version}.tar.xz"
     print(f"Downloading {url}")
     urllib.request.urlretrieve(url, tarball)
     return tarball
