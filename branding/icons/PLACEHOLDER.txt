@@ -1,0 +1,2 @@
+Replace this file with real Phosphite icon assets.
+See branding/README.md for the required file list.

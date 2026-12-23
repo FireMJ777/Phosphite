@@ -1,0 +1,46 @@
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -1,4 +1,5 @@
+ // Copyright 2012 The Chromium Authors. All rights reserved.
++// Phosphite: default low-RAM / low-CPU startup flags.
+ // Use of this source code is governed by a BSD-style license.
+ 
+ #include "chrome/browser/chrome_browser_main.h"
+@@ -40,6 +41,7 @@
+ #include "chrome/common/chrome_switches.h"
+ #include "components/version_info/version_info.h"
++#include "phosphite/defaults.h"
+ 
+ namespace {
+ 
+@@ -120,6 +122,18 @@ int ChromeBrowserMainParts::PreEarlyInitialization() {
+   // Existing initialization code...
++  // Phosphite: apply default low-RAM / low-CPU flags unless the user overrides them.
++  if (!command_line->HasSwitch(switches::kRendererProcessLimit)) {
++    command_line->AppendSwitchASCII(switches::kRendererProcessLimit, "4");
++  }
++  if (!command_line->HasSwitch("disable-background-networking")) {
++    command_line->AppendSwitch("disable-background-networking");
++  }
++  if (!command_line->HasSwitch("enable-features")) {
++    command_line->AppendSwitchASCII("enable-features",
++        "HighEfficiencyModeAvailable,BatterySaverModeAvailable");
++  }
++
+   return 0;
+ }
+ 
+--- a/content/public/common/content_switches.cc
++++ b/content/public/common/content_switches.cc
+@@ -1,4 +1,5 @@
+ // Copyright 2012 The Chromium Authors. All rights reserved.
++// Phosphite: expose renderer process limit switch documentation.
+ // Use of this source code is governed by a BSD-style license.
+ 
+ #include "content/public/common/content_switches.h"
+ 
+@@ -50,6 +51,9 @@ const char kRendererProcessLimit[] = "renderer-process-limit";
++// Phosphite default: cap renderer processes at 4 to save RAM/CPU.
++// Override with --renderer-process-limit=N on the command line.
++
+ const char kSitePerProcess[] = "site-per-process";

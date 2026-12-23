@@ -1,0 +1,48 @@
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -1,4 +1,4 @@
+-// Chromium / ungoogled-chromium branding
++// Phosphite branding
+ // Copyright 2012 The Chromium Authors. All rights reserved.
+ 
+ #include "chrome/app/chrome_main_delegate.h"
+@@ -40,7 +40,7 @@ void ChromeMainDelegate::PreSandboxStartup() {
+-  SetBrowserClient(new ChromeContentBrowserClient());
++  // Phosphite: browser client stays the same; product name overridden below.
+   SetBrowserClient(new ChromeContentBrowserClient());
+ 
+--- a/components/version_info/version_info_values.h
++++ b/components/version_info/version_info_values.h
+@@ -1,8 +1,8 @@
+ #ifndef COMPONENTS_VERSION_INFO_VERSION_INFO_VALUES_H_
+ #define COMPONENTS_VERSION_INFO_VERSION_INFO_VALUES_H_
+ 
+-#define PRODUCT_NAME "Chromium"
+-#define PRODUCT_SHORT_NAME "Chromium"
++#define PRODUCT_NAME "Phosphite"
++#define PRODUCT_SHORT_NAME "Phosphite"
+ 
+ #define COMPANY_NAME "The Chromium Authors"
+ 
+--- a/chrome/common/chrome_constants.h
++++ b/chrome/common/chrome_constants.h
+@@ -1,6 +1,6 @@
+ #ifndef CHROME_COMMON_CHROME_CONSTANTS_H_
+ #define CHROME_COMMON_CHROME_CONSTANTS_H_
+ 
+-#define kBrowserProcessExecutableName "chrome"
++#define kBrowserProcessExecutableName "phosphite"
+ 
+ #endif  // CHROME_COMMON_CHROME_CONSTANTS_H_
+ 
+--- a/chrome/installer/.../branding.nsi (Windows)
++++ b/chrome/installer/.../branding.nsi (Windows)
+@@ -1,4 +1,4 @@
+-Name "Chromium"
++Name "Phosphite"
+ 
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1,4 +1,4 @@
+-// Chromium browser view
++// Phosphite browser view

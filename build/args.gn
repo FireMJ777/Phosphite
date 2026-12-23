@@ -1,0 +1,34 @@
+# Phosphite Browser - shared compile-time args
+# Apply with: gn gen out/Release --args="$(cat build/args.gn)"
+
+is_debug = false
+is_official_build = true
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+
+enable_nacl = false
+enable_reporting = false
+enable_hangout_services_extension = false
+safe_browsing_mode = 0
+
+enable_extensions = true
+enable_pdf = true
+enable_widevine = true
+
+google_api_key = ""
+google_default_client_id = ""
+google_default_client_secret = ""
+
+# Performance / lite defaults
+# Thin LTO keeps RAM use lower than full LTO on build runners.
+use_thin_lto = true
+# PGO profile guided optimization (set pgo_data_path when available).
+# pgo_data_path = "//pgo_profiles"
+
+# GPU rasterization for fast scrolling/video.
+enable_gpu_rasterization = true
+enable_oop_rasterization = true
+
+# Disable crashpad/reporting already handled by enable_reporting = false.
+# Keep Widevine and PDF enabled for site compatibility.
