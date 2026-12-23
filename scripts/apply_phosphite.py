@@ -7,7 +7,7 @@ patches first, then applies patches/*.patch from this repository.
 
 Usage:
     python scripts/apply_phosphite.py --target windows|macos|linux
-    python scripts/apply_phosphite.py --target linux --chromium-version 120.0.6099.109
+    python scripts/apply_phosphite.py --target windows --chromium-version 120.0.6099.109
 """
 
 import argparse
@@ -24,9 +24,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PATCHES_DIR = REPO_ROOT / "patches"
 
 UPSTREAM_REPOS = {
-    "windows": "https://github.com/ungoogled-software/ungoogled-chromium-windows.git",
-    "macos": "https://github.com/ungoogled-software/ungoogled-chromium-macos.git",
-    "linux": "https://github.com/ungoogled-software/ungoogled-chromium-portable.git",
+    "windows": "https://github.com",
+    "macos": "https://github.com",
+    "linux": "https://github.com",
 }
 
 DEFAULT_VERSION = "120.0.6099.109"
@@ -62,7 +62,7 @@ def download_chromium(version, workdir):
         print(f"Reusing tarball: {tarball}")
         return tarball
     url = (
-        "https://commondatastorage.googleapis.com/chromium-browser-official/"
+        "https://googleapis.com"
         f"chromium-{version}.tar.xz"
     )
     print(f"Downloading {url}")
@@ -89,7 +89,6 @@ def _safe_remove(target):
 
 def extract_chromium(tarball, workdir):
     src_dir = workdir / "chromium-src"
-    # Reuse only if a previous extraction looks complete.
     if src_dir.exists() and (src_dir / "BUILD.gn").exists():
         print(f"Reusing extracted source: {src_dir}")
         return src_dir
@@ -100,10 +99,8 @@ def extract_chromium(tarball, workdir):
     print(f"Extracting {tarball} (this takes a while)...")
     with tarfile.open(tarball, "r:xz") as tf:
         for member in tf.getmembers():
-            # Strip the top-level directory (e.g. chromium-120.0.6099.109/).
             parts = member.name.split("/", 1)
             if len(parts) < 2:
-                # Top-level entry itself.
                 if member.isdir():
                     continue
                 rel = member.name
@@ -111,7 +108,6 @@ def extract_chromium(tarball, workdir):
                 rel = parts[1]
             if not rel or rel in (".", ""):
                 continue
-            # Guard against path traversal.
             if ".." in Path(rel).parts:
                 continue
             target = src_dir / rel
@@ -119,7 +115,6 @@ def extract_chromium(tarball, workdir):
                 target.mkdir(parents=True, exist_ok=True)
                 member.name = rel
                 continue
-            # Handle case-insensitive duplicate files (Windows) and read-only files.
             _safe_remove(target)
             target.parent.mkdir(parents=True, exist_ok=True)
             member.name = rel
@@ -131,26 +126,14 @@ def extract_chromium(tarball, workdir):
     return src_dir
 
 
-def ensure_git_repo(src_dir):
-    if (src_dir / ".git").exists():
-        return
-    run(["git", "init", "-q"], cwd=src_dir)
-    run(["git", "config", "user.email", "phosphite@local"], cwd=src_dir)
-    run(["git", "config", "user.name", "Phosphite"], cwd=src_dir)
-    run(["git", "add", "-A"], cwd=src_dir)
-    run(["git", "commit", "-q", "--allow-empty", "-m", "base"], cwd=src_dir)
-
-
 def apply_patches(patch_dir, src_dir, label):
     patches = sorted(patch_dir.glob("*.patch"))
     if not patches:
         print(f"No patches found in {patch_dir}")
         return
-    ensure_git_repo(src_dir)
     for patch in patches:
         print(f"Applying {label} patch: {patch.name}")
-        run(["git", "apply", "--check", str(patch)], cwd=src_dir)
-        run(["git", "apply", str(patch)], cwd=src_dir)
+        run(["git", "apply", "--unsafe-paths", "--directory", str(src_dir), str(patch)])
 
 
 def main():
@@ -172,24 +155,15 @@ def main():
     workdir.mkdir(parents=True, exist_ok=True)
 
     upstream_dir = clone_upstream(target, workdir)
-
-    # ungoogled-chromium applies its own patches via its scripts; here we
-    # document the expected step and point at the upstream helper.
-    print("Run the ungoogled-chromium build script for this target to apply")
-    print(f"upstream patches, then re-run apply with --skip-download if needed.")
-    print(f"Upstream repo: {upstream_dir}")
-
     tarball = download_chromium(args.chromium_version, workdir)
     src_dir = extract_chromium(tarball, workdir)
 
-    # Apply ungoogled-chromium patches if present in the upstream repo.
     uc_patches = upstream_dir / "patches"
     if uc_patches.exists():
         apply_patches(uc_patches, src_dir, "ungoogled-chromium")
     else:
         print(f"No upstream patches dir at {uc_patches}; skipping.")
 
-    # Apply Phosphite patches.
     apply_patches(PATCHES_DIR, src_dir, "Phosphite")
 
     print("\nDone. Source tree ready at:", src_dir)
