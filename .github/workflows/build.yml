@@ -5,10 +5,14 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -42,61 +46,140 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.4
+        uses: mozilla-actions/sccache-action@v0.0.9
 
-      - name: Cache build
+      - name: Cache downloads and upstream clones
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cache/sccache
-            build-work
-          key: phosphite-${{ matrix.os }}-${{ hashFiles('build/args.gn', 'patches/**') }}
+            build-work/download-cache
+            build-work/ungoogled-chromium-*
+          key: phosphite-v2-${{ matrix.os }}-${{ hashFiles('build/args.gn', 'patches/**', 'scripts/apply_phosphite.py') }}
           restore-keys: |
-            phosphite-${{ matrix.os }}-
+            phosphite-v2-${{ matrix.os }}-
 
       - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y git python3 ninja-build clang lld pkg-config \
-            libgtk-3-dev libxss1 libnss3-dev libasound2-dev libatk1.0-dev \
-            libatk-bridge2.0-dev libcups2-dev libdrm-dev libgbm-dev \
-            libxkbcommon-dev libpango1.0-dev libcairo2-dev
+          sudo apt-get install -y git curl python3 python3-pip ninja-build clang lld \
+            pkg-config golang-go gperf nodejs npm clang-format libgtk-3-dev libxss1 \
+            libnss3-dev libasound2-dev libatk1.0-dev libatk-bridge2.0-dev \
+            libcups2-dev libdrm-dev libgbm-dev libxkbcommon-dev libpango1.0-dev libcairo2-dev
+          sudo npm install -g esbuild typescript
 
       - name: Install build dependencies (macOS)
         if: runner.os == 'macOS'
-        run: |
-          brew install ninja sccache
+        run: brew install ninja esbuild go
 
       - name: Apply Phosphite patches
-        run: |
-          python scripts/apply_phosphite.py
+        run: python scripts/apply_phosphite.py
 
-      - name: Configure GN
+      - name: Set up MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Prepare GN and Rust tools (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
         run: |
+          set -euo pipefail
           cd build-work/chromium-src
-          gn gen out/Release --args="$(cat $GITHUB_WORKSPACE/build/args.gn)"
+          python tools/gn/bootstrap/bootstrap.py -o out/Release/gn.exe --skip-generate-buildfiles
+          python tools/rust/build_bindgen.py --skip-test
+          rust_bin="$(pwd -W)/third_party/rust-toolchain/bin"
+          crubit_root="$(pwd -W)/third_party/rust-toolchain/crubit"
+          crubit_target="$(pwd -W)/out/crubit"
+          RUSTC="$rust_bin/rustc.exe" CARGO_HOME="$crubit_target/cargo_home" \
+            RUSTFLAGS="-Ctarget-feature=+crt-static" \
+            "$rust_bin/cargo.exe" build --release --locked \
+            -p cc_bindings_from_rs --bin cc_bindings_from_rs \
+            --manifest-path "$crubit_root/lib/third_party/crubit/Cargo.toml" \
+            --target-dir "$crubit_target"
+          mkdir -p "$crubit_root/bin"
+          cp "$crubit_target/release/cc_bindings_from_rs.exe" "$crubit_root/bin/"
+          cp "$rust_bin"/*.dll "$crubit_root/bin/"
+          "$crubit_root/bin/cc_bindings_from_rs.exe" --help > /dev/null
+          ./out/Release/gn.exe gen out/Release
+
+      - name: Prepare GN and Rust tools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          cd build-work/chromium-src
+          CXX=clang++ python3 tools/gn/bootstrap/bootstrap.py -o out/Release/gn --skip-generate-buildfiles
+          python3 tools/rust/build_bindgen.py --skip-test
+          rust_dir="$(pwd)/third_party/rust-toolchain"
+          crubit_root="$rust_dir/crubit"
+          crubit_target="$(pwd)/out/crubit"
+          CARGO_HOME="$crubit_target/cargo_home" RUSTC="$rust_dir/bin/rustc" \
+            RUSTFLAGS="-Clink-args=-Wl,-rpath,@loader_path/../../rustc/lib" \
+            "$rust_dir/bin/cargo" build --release --locked \
+            -p cc_bindings_from_rs --bin cc_bindings_from_rs \
+            --manifest-path "$crubit_root/lib/third_party/crubit/Cargo.toml" \
+            --target-dir "$crubit_target"
+          mkdir -p "$crubit_root/bin"
+          cp "$crubit_target/release/cc_bindings_from_rs" "$crubit_root/bin/"
+          "$crubit_root/bin/cc_bindings_from_rs" --help > /dev/null
+          ./out/Release/gn gen out/Release
+
+      - name: Prepare GN and Rust tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cd build-work/chromium-src
+          python3 tools/rust/update_rust.py
+          python3 tools/clang/scripts/update.py
+          mkdir -p third_party/node/linux/node-linux-x64/bin
+          ln -sf "$(command -v node)" third_party/node/linux/node-linux-x64/bin/node
+          mkdir -p third_party/gperf/cipd/bin
+          ln -sf "$(command -v gperf)" third_party/gperf/cipd/bin/gperf
+          mkdir -p third_party/dawn/tools/golang/linux-amd64/bin
+          ln -sf "$(command -v go)" third_party/dawn/tools/golang/linux-amd64/bin/go
+          mkdir -p buildtools/linux64-format
+          ln -sf "$(command -v clang-format)" buildtools/linux64-format/clang-format
+          esbuild_version="$(esbuild --version)"
+          npm install --prefix "$GITHUB_WORKSPACE/build-work/esbuild-node" --no-save \
+            --package-lock=false --no-bin-links --ignore-scripts --omit=optional \
+            --no-audit --no-fund "esbuild@$esbuild_version"
+          rm -rf third_party/devtools-frontend/src/node_modules/esbuild
+          ln -s "$GITHUB_WORKSPACE/build-work/esbuild-node/node_modules/esbuild" \
+            third_party/devtools-frontend/src/node_modules/esbuild
+          mkdir -p third_party/typescript/linux-amd64/src/lib
+          ln -sf "$(command -v tsc)" third_party/typescript/linux-amd64/src/lib/tsc
+          python3 tools/rust/build_bindgen.py --skip-test
+          python3 tools/gn/bootstrap/bootstrap.py -o out/Release/gn --skip-generate-buildfiles
+          ./out/Release/gn gen out/Release
 
       - name: Build
         env:
           SCCACHE_GHA_CACHE: "true"
           RUSTC_WRAPPER: sccache
         run: |
+          set -euo pipefail
           cd build-work/chromium-src
-          ninja -C out/Release chrome
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ./third_party/ninja/ninja.exe -C out/Release chrome
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            ninja -C out/Release chrome chromedriver
+          else
+            ninja -C out/Release chrome chromedriver chrome_sandbox
+          fi
 
       - name: Package
+        shell: bash
         run: |
+          set -euo pipefail
           cd build-work/chromium-src/out/Release
           if [ "$RUNNER_OS" = "Windows" ]; then
-            7z a ../../../phosphite-windows.zip chrome.exe *.dll
+            7z a "$GITHUB_WORKSPACE/build-work/phosphite-windows.zip" chrome.exe *.dll
           elif [ "$RUNNER_OS" = "macOS" ]; then
-            zip -r ../../../phosphite-macos.zip Phosphite.app
+            ditto -c -k --keepParent Chromium.app "$GITHUB_WORKSPACE/build-work/phosphite-macos.zip"
           else
-            tar czf ../../../phosphite-linux.tar.gz chrome
+            tar czf "$GITHUB_WORKSPACE/build-work/phosphite-linux.tar.gz" chrome chrome_sandbox
           fi
 
       - name: Upload artifact
