@@ -82,6 +82,24 @@ jobs:
       - name: Apply Phosphite patches
         run: python scripts/apply_phosphite.py
 
+      - name: Install Windows SDK 10.0.28000 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sdkRoot = "C:\Program Files (x86)\Windows Kits\10\Include\10.0.28000.0"
+          if (Test-Path $sdkRoot) {
+            Write-Host "Windows SDK 10.0.28000.0 is already installed"
+            exit 0
+          }
+          $setup = "$env:RUNNER_TEMP\winsdksetup.exe"
+          $url = "https://download.microsoft.com/download/1212c40d-4d67-46b9-a835-3dd8e9bbfcc4/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe"
+          Invoke-WebRequest -Uri $url -OutFile $setup
+          $p = Start-Process -FilePath $setup -ArgumentList "/features + /q /norestart" -Wait -PassThru
+          Write-Host "SDK installer exit code: $($p.ExitCode)"
+          if (-not (Test-Path $sdkRoot)) {
+            throw "Windows SDK 10.0.28000.0 is still missing after install"
+          }
+
       - name: Set up MSVC (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
