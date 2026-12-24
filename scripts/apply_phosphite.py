@@ -23,11 +23,10 @@ UPSTREAM_REPOS = {
 }
 
 CHROMIUM_BASE = f"https://{GCS_DOMAIN}/chromium-browser-official"
-DEFAULT_VERSION = "120.0.6099.109"
 
 
 def run(cmd, cwd=None):
-    print("+", " ".join(cmd))
+    print("+", " ".join(str(c) for c in cmd))
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
@@ -50,6 +49,17 @@ def clone_upstream(target, workdir):
     return dest
 
 
+def get_matching_version(ug_core, cli_version):
+    if cli_version:
+        return cli_version
+    ver_file = ug_core / "chromium_version.txt"
+    if ver_file.exists():
+        ver = ver_file.read_text(encoding="utf-8").strip()
+        print(f"Detected matching Chromium version from upstream: {ver}")
+        return ver
+    raise FileNotFoundError(f"Could not find chromium_version.txt in {ug_core}")
+
+
 def download_chromium(version, workdir):
     tarball = workdir / f"chromium-{version}.tar.xz"
     if tarball.exists():
@@ -62,6 +72,7 @@ def download_chromium(version, workdir):
 
 
 def _safe_remove(target):
+    """Remove an existing file/dir, clearing read-only flags first (Windows)."""
     if not target.exists() and not target.is_symlink():
         return
     try:
@@ -128,6 +139,69 @@ def find_patch_bin():
     return None
 
 
+def run_upstream_steps(ug_core, upstream_dir, src_dir, workdir):
+    """Run downloads, binary pruning, patching, and domain substitution."""
+    run([sys.executable, "-m", "pip", "install", "-q", "httplib2"])
+
+    dl_script = ug_core / "utils" / "downloads.py"
+    dl_cache = workdir / "download-cache"
+    dl_cache.mkdir(parents=True, exist_ok=True)
+
+    ini_files = []
+    for base in (ug_core, upstream_dir):
+        if base.exists():
+            ini_files.extend(sorted(base.glob("downloads*.ini")))
+
+    seen_inis = set()
+    for ini_path in ini_files:
+        resolved = ini_path.resolve()
+        if resolved in seen_inis:
+            continue
+        seen_inis.add(resolved)
+        print(f"Retrieving and unpacking dependencies from {ini_path.name}...")
+        run([sys.executable, str(dl_script), "retrieve", "-i", str(ini_path), "-c", str(dl_cache)])
+        run([sys.executable, str(dl_script), "unpack", "-i", str(ini_path), "-c", str(dl_cache), str(src_dir)])
+
+    prune_py = ug_core / "utils" / "prune_binaries.py"
+    for base in (ug_core, upstream_dir):
+        pruning_list = base / "pruning.list"
+        if prune_py.exists() and pruning_list.exists():
+            print(f"Pruning binaries using {pruning_list}...")
+            run([sys.executable, str(prune_py), str(src_dir), str(pruning_list)])
+
+    patches_py = ug_core / "utils" / "patches.py"
+    patch_bin = find_patch_bin()
+    for base in (ug_core, upstream_dir):
+        patch_dir = base / "patches"
+        if patches_py.exists() and patch_dir.exists():
+            print(f"Applying patches from {patch_dir}...")
+            cmd = [sys.executable, str(patches_py), "apply"]
+            if patch_bin:
+                cmd.extend(["--patch-bin", patch_bin])
+            cmd.extend([str(src_dir), str(patch_dir)])
+            run(cmd)
+
+    dom_py = ug_core / "utils" / "domain_substitution.py"
+    for base in (ug_core, upstream_dir):
+        dom_list = base / "domain_substitution.list"
+        dom_regex = (base / "domain_regex.list") if (base / "domain_regex.list").exists() else (ug_core / "domain_regex.list")
+        if dom_py.exists() and dom_regex.exists() and dom_list.exists():
+            dom_cache = workdir / f"dom-cache-{base.name}.tar.gz"
+            print(f"Applying domain substitution from {dom_list}...")
+            run([
+                sys.executable,
+                str(dom_py),
+                "apply",
+                "-r",
+                str(dom_regex),
+                "-f",
+                str(dom_list),
+                "-c",
+                str(dom_cache),
+                str(src_dir),
+            ])
+
+
 def apply_phosphite_tweaks(src_dir):
     """Inject Phosphite low-RAM/CPU flags and branding directly into Chromium source."""
     print("Applying Phosphite runtime defaults and branding...")
@@ -152,6 +226,8 @@ def apply_phosphite_tweaks(src_dir):
             text = text.replace(anchor, injection, 1)
             main_cc.write_text(text, encoding="utf-8")
             print("Patched chrome_browser_main.cc with Phosphite lite defaults.")
+        else:
+            print("Warning: anchor not found or already patched in chrome_browser_main.cc")
 
     ver_template = src_dir / "components/version_info/version_info_values.h.version"
     if ver_template.exists():
@@ -165,7 +241,7 @@ def apply_phosphite_tweaks(src_dir):
 def main():
     parser = argparse.ArgumentParser(description="Apply Phosphite patch overlay")
     parser.add_argument("--target", choices=["windows", "macos", "linux"], default=None)
-    parser.add_argument("--chromium-version", default=DEFAULT_VERSION)
+    parser.add_argument("--chromium-version", default=None)
     parser.add_argument("--workdir", default=None)
     args = parser.parse_args()
 
@@ -174,22 +250,15 @@ def main():
     workdir.mkdir(parents=True, exist_ok=True)
 
     upstream_dir = clone_upstream(target, workdir)
-    tarball = download_chromium(args.chromium_version, workdir)
+    ug_core = upstream_dir / "ungoogled-chromium" if (upstream_dir / "ungoogled-chromium").exists() else upstream_dir
+
+    version = get_matching_version(ug_core, args.chromium_version)
+    tarball = download_chromium(version, workdir)
     src_dir = extract_chromium(tarball, workdir)
 
-    ug_core = upstream_dir / "ungoogled-chromium" if (upstream_dir / "ungoogled-chromium").exists() else upstream_dir
-    patches_py = ug_core / "utils" / "patches.py"
-    ug_patches = ug_core / "patches"
-    if patches_py.exists() and ug_patches.exists():
-        print("Applying ungoogled-chromium core patches...")
-        cmd = [sys.executable, str(patches_py), "apply"]
-        patch_bin = find_patch_bin()
-        if patch_bin:
-            cmd.extend(["--patch-bin", patch_bin])
-        cmd.extend([str(src_dir), str(ug_patches)])
-        run(cmd)
-
+    run_upstream_steps(ug_core, upstream_dir, src_dir, workdir)
     apply_phosphite_tweaks(src_dir)
+
     print("\nDone. Source tree ready at:", src_dir)
 
 
