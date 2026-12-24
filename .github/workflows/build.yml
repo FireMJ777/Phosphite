@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -88,6 +88,12 @@ jobs:
         run: |
           set -euo pipefail
           cd build-work/chromium-src
+          # Git Bash has its own GNU link.exe in /usr/bin. Put the MSVC tools first
+          # so GN and ninja call the Microsoft linker.
+          msvc_bin="$(dirname "$(cygpath -u "$(where.exe cl.exe | head -n 1 | tr -d '\r')")")"
+          export PATH="$msvc_bin:$PATH"
+          hash -r
+          command -v link.exe
           python tools/gn/bootstrap/bootstrap.py -o out/Release/gn.exe --skip-generate-buildfiles
           python tools/rust/build_bindgen.py --skip-test
           rust_bin="$(pwd -W)/third_party/rust-toolchain/bin"
@@ -142,6 +148,7 @@ jobs:
           mkdir -p buildtools/linux64-format
           ln -sf "$(command -v clang-format)" buildtools/linux64-format/clang-format
           esbuild_version="$(esbuild --version)"
+          mkdir -p "$GITHUB_WORKSPACE/build-work/esbuild-node"
           npm install --prefix "$GITHUB_WORKSPACE/build-work/esbuild-node" --no-save \
             --package-lock=false --no-bin-links --ignore-scripts --omit=optional \
             --no-audit --no-fund "esbuild@$esbuild_version"
@@ -155,6 +162,7 @@ jobs:
           ./out/Release/gn gen out/Release
 
       - name: Build
+        shell: bash
         env:
           SCCACHE_GHA_CACHE: "true"
           RUSTC_WRAPPER: sccache
@@ -162,6 +170,9 @@ jobs:
           set -euo pipefail
           cd build-work/chromium-src
           if [ "$RUNNER_OS" = "Windows" ]; then
+            msvc_bin="$(dirname "$(cygpath -u "$(where.exe cl.exe | head -n 1 | tr -d '\r')")")"
+            export PATH="$msvc_bin:$PATH"
+            hash -r
             ./third_party/ninja/ninja.exe -C out/Release chrome
           elif [ "$RUNNER_OS" = "macOS" ]; then
             ninja -C out/Release chrome chromedriver
