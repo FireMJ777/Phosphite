@@ -1,5 +1,5 @@
 # Phosphite Browser - shared compile-time args
-# Apply with: gn gen out/Release --args="$(cat build/args.gn)"
+# The apply script merges these flags into out/Release/args.gn.
 
 is_debug = false
 is_official_build = true
@@ -29,6 +29,11 @@ use_thin_lto = true
 # GPU rasterization for fast scrolling/video.
 enable_gpu_rasterization = true
 enable_oop_rasterization = true
+
+# Build without the Chromium sysroot download or V8's libclang metagen step;
+# both need extra tool downloads that CI does not provide.
+use_sysroot = false
+v8_use_metagen = false
 
 # Disable crashpad/reporting already handled by enable_reporting = false.
 # Keep Widevine and PDF enabled for site compatibility.
