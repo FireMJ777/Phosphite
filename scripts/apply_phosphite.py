@@ -61,11 +61,11 @@ def get_matching_version(ug_core, cli_version):
 
 
 def download_chromium(version, workdir):
-    tarball = workdir / f"chromium-{version}.tar.xz"
+    tarball = workdir / f"chromium-{version}-lite.tar.xz"
     if tarball.exists():
         print(f"Reusing tarball: {tarball}")
         return tarball
-    url = f"{CHROMIUM_BASE}/chromium-{version}.tar.xz"
+    url = f"{CHROMIUM_BASE}/chromium-{version}-lite.tar.xz"
     print(f"Downloading {url}")
     urllib.request.urlretrieve(url, tarball)
     return tarball
@@ -113,8 +113,8 @@ def extract_chromium(tarball, workdir):
             target = src_dir / rel
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
-                member.name = rel
                 continue
+            # Handle case-insensitive duplicate files (Windows) and read-only files.
             _safe_remove(target)
             target.parent.mkdir(parents=True, exist_ok=True)
             member.name = rel
@@ -126,8 +126,15 @@ def extract_chromium(tarball, workdir):
     return src_dir
 
 
-def find_patch_bin():
-    """Locate GNU patch.exe on Windows (bundled with Git for Windows)."""
+def find_patch_bin(src_dir=None):
+    """Locate GNU patch. Prefer the downloaded Git for Windows copy."""
+    if src_dir is not None:
+        for candidate in (
+            src_dir / "third_party" / "git" / "usr" / "bin" / "patch.exe",
+            src_dir / "third_party" / "git" / "usr" / "bin" / "patch",
+        ):
+            if candidate.exists():
+                return str(candidate)
     patch_path = shutil.which("patch")
     if patch_path:
         return patch_path
@@ -139,39 +146,85 @@ def find_patch_bin():
     return None
 
 
+def unique_bases(ug_core, upstream_dir):
+    """Return the core and platform repos without duplicates."""
+    bases = []
+    seen = set()
+    for base in (ug_core, upstream_dir):
+        resolved = base.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        bases.append(base)
+    return bases
+
+
+def _find_core_downloads_ini(ug_core):
+    """Find a downloads INI that contains the [chromium] source archive."""
+    for ini in sorted(ug_core.glob("downloads*.ini")):
+        try:
+            if "[chromium]" in ini.read_text(encoding="utf-8", errors="ignore"):
+                return ini
+        except OSError:
+            continue
+    return None
+
+
+def _retrieve_and_unpack(downloads_py, ini_files, dl_cache, src_dir):
+    """Use the official downloads.py to fetch and unpack archives."""
+    if not downloads_py.exists() or not ini_files:
+        return
+    for ini in ini_files:
+        print(f"Retrieving dependencies from {ini}...")
+        run([sys.executable, str(downloads_py), "retrieve", "-i", str(ini), "-c", str(dl_cache)])
+    for ini in ini_files:
+        print(f"Unpacking dependencies from {ini}...")
+        run([
+            sys.executable,
+            str(downloads_py),
+            "unpack",
+            "-i",
+            str(ini),
+            "-c",
+            str(dl_cache),
+            str(src_dir),
+        ])
+
+
 def run_upstream_steps(ug_core, upstream_dir, src_dir, workdir):
     """Run downloads, binary pruning, patching, and domain substitution."""
-    run([sys.executable, "-m", "pip", "install", "-q", "httplib2"])
+    bases = unique_bases(ug_core, upstream_dir)
+    src_dir.mkdir(parents=True, exist_ok=True)
 
-    dl_script = ug_core / "utils" / "downloads.py"
     dl_cache = workdir / "download-cache"
     dl_cache.mkdir(parents=True, exist_ok=True)
+    downloads_py = ug_core / "utils" / "downloads.py"
 
     ini_files = []
-    for base in (ug_core, upstream_dir):
-        if base.exists():
-            ini_files.extend(sorted(base.glob("downloads*.ini")))
-
     seen_inis = set()
-    for ini_path in ini_files:
-        resolved = ini_path.resolve()
-        if resolved in seen_inis:
+    for base in bases:
+        if not base.exists():
             continue
-        seen_inis.add(resolved)
-        print(f"Retrieving and unpacking dependencies from {ini_path.name}...")
-        run([sys.executable, str(dl_script), "retrieve", "-i", str(ini_path), "-c", str(dl_cache)])
-        run([sys.executable, str(dl_script), "unpack", "-i", str(ini_path), "-c", str(dl_cache), str(src_dir)])
+        for ini_path in sorted(base.glob("downloads*.ini")):
+            resolved = ini_path.resolve()
+            if resolved in seen_inis:
+                continue
+            seen_inis.add(resolved)
+            ini_files.append(ini_path)
+
+    _retrieve_and_unpack(downloads_py, ini_files, dl_cache, src_dir)
 
     prune_py = ug_core / "utils" / "prune_binaries.py"
-    for base in (ug_core, upstream_dir):
-        pruning_list = base / "pruning.list"
-        if prune_py.exists() and pruning_list.exists():
-            print(f"Pruning binaries using {pruning_list}...")
-            run([sys.executable, str(prune_py), str(src_dir), str(pruning_list)])
+    pruning_list = ug_core / "pruning.list"
+    if not pruning_list.exists():
+        pruning_list = upstream_dir / "pruning.list"
+    if prune_py.exists() and pruning_list.exists():
+        print(f"Pruning binaries using {pruning_list}...")
+        run([sys.executable, str(prune_py), str(src_dir), str(pruning_list)])
 
     patches_py = ug_core / "utils" / "patches.py"
-    patch_bin = find_patch_bin()
-    for base in (ug_core, upstream_dir):
+    patch_bin = find_patch_bin(src_dir)
+    for base in bases:
         patch_dir = base / "patches"
         if patches_py.exists() and patch_dir.exists():
             print(f"Applying patches from {patch_dir}...")
@@ -182,24 +235,40 @@ def run_upstream_steps(ug_core, upstream_dir, src_dir, workdir):
             run(cmd)
 
     dom_py = ug_core / "utils" / "domain_substitution.py"
-    for base in (ug_core, upstream_dir):
+    for base in bases:
         dom_list = base / "domain_substitution.list"
-        dom_regex = (base / "domain_regex.list") if (base / "domain_regex.list").exists() else (ug_core / "domain_regex.list")
-        if dom_py.exists() and dom_regex.exists() and dom_list.exists():
-            dom_cache = workdir / f"dom-cache-{base.name}.tar.gz"
-            print(f"Applying domain substitution from {dom_list}...")
-            run([
-                sys.executable,
-                str(dom_py),
-                "apply",
-                "-r",
-                str(dom_regex),
-                "-f",
-                str(dom_list),
-                "-c",
-                str(dom_cache),
-                str(src_dir),
-            ])
+        dom_regex = base / "domain_regex.list"
+        if not dom_regex.exists():
+            dom_regex = ug_core / "domain_regex.list"
+        if not (dom_py.exists() and dom_regex.exists() and dom_list.exists()):
+            continue
+        dom_cache = workdir / f"dom-cache-{base.name}.tar.gz"
+        if dom_cache.exists():
+            dom_cache.unlink()
+        print(f"Applying domain substitution from {dom_list}...")
+        run([
+            sys.executable,
+            str(dom_py),
+            "apply",
+            "-r",
+            str(dom_regex),
+            "-f",
+            str(dom_list),
+            "-c",
+            str(dom_cache),
+            str(src_dir),
+        ])
+
+
+def _ensure_include(text, include_line):
+    if include_line in text:
+        return text
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.startswith("#include "):
+            lines.insert(index, include_line + "\n")
+            return "".join(lines)
+    return include_line + "\n" + text
 
 
 def apply_phosphite_tweaks(src_dir):
@@ -210,19 +279,23 @@ def apply_phosphite_tweaks(src_dir):
     if main_cc.exists():
         text = main_cc.read_text(encoding="utf-8", errors="ignore")
         anchor = "int ChromeBrowserMainParts::PreEarlyInitialization() {"
-        injection = """int ChromeBrowserMainParts::PreEarlyInitialization() {
-  // Phosphite: force ultra-lite memory and CPU defaults unless user overrides
-  base::CommandLine* phosphite_cmd = base::CommandLine::ForCurrentProcess();
-  if (!phosphite_cmd->HasSwitch("renderer-process-limit")) {
-    phosphite_cmd->AppendSwitchASCII("renderer-process-limit", "4");
-  }
-  if (!phosphite_cmd->HasSwitch("disable-background-networking")) {
-    phosphite_cmd->AppendSwitch("disable-background-networking");
-  }
-  if (!phosphite_cmd->HasSwitch("enable-features")) {
-    phosphite_cmd->AppendSwitchASCII("enable-features", "HighEfficiencyModeAvailable,BatterySaverModeAvailable");
-  }"""
+        injection = (
+            "int ChromeBrowserMainParts::PreEarlyInitialization() {\n"
+            "  // Phosphite: force ultra-lite memory and CPU defaults unless user overrides\n"
+            "  base::CommandLine* phosphite_cmd = base::CommandLine::ForCurrentProcess();\n"
+            "  if (!phosphite_cmd->HasSwitch(\"renderer-process-limit\")) {\n"
+            "    phosphite_cmd->AppendSwitchASCII(\"renderer-process-limit\", \"4\");\n"
+            "  }\n"
+            "  if (!phosphite_cmd->HasSwitch(\"disable-background-networking\")) {\n"
+            "    phosphite_cmd->AppendSwitch(\"disable-background-networking\");\n"
+            "  }\n"
+            "  if (!phosphite_cmd->HasSwitch(\"enable-features\")) {\n"
+            "    phosphite_cmd->AppendSwitchASCII(\"enable-features\",\n"
+            "        \"HighEfficiencyModeAvailable,BatterySaverModeAvailable\");\n"
+            "  }\n"
+        )
         if anchor in text and "phosphite_cmd" not in text:
+            text = _ensure_include(text, '#include "base/command_line.h"')
             text = text.replace(anchor, injection, 1)
             main_cc.write_text(text, encoding="utf-8")
             print("Patched chrome_browser_main.cc with Phosphite lite defaults.")
@@ -252,11 +325,29 @@ def main():
     upstream_dir = clone_upstream(target, workdir)
     ug_core = upstream_dir / "ungoogled-chromium" if (upstream_dir / "ungoogled-chromium").exists() else upstream_dir
 
-    version = get_matching_version(ug_core, args.chromium_version)
-    tarball = download_chromium(version, workdir)
-    src_dir = extract_chromium(tarball, workdir)
+    src_dir = workdir / "chromium-src"
+    marker = workdir / ".phosphite-prepared"
 
-    run_upstream_steps(ug_core, upstream_dir, src_dir, workdir)
+    if marker.exists() and (src_dir / "BUILD.gn").exists():
+        print(f"Reusing prepared source tree: {src_dir}")
+    else:
+        # Start from a clean tree if a previous run was interrupted.
+        if src_dir.exists():
+            shutil.rmtree(src_dir, ignore_errors=True)
+        core_ini = _find_core_downloads_ini(ug_core)
+        if core_ini is not None:
+            # Official downloads.py fetches and unpacks the Chromium archive
+            # (it also handles Windows extraction safely).
+            src_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            # Fallback: fetch and unpack the archive ourselves.
+            version = get_matching_version(ug_core, args.chromium_version)
+            tarball = download_chromium(version, workdir)
+            src_dir = extract_chromium(tarball, workdir)
+
+        run_upstream_steps(ug_core, upstream_dir, src_dir, workdir)
+        marker.write_text("ok", encoding="utf-8")
+
     apply_phosphite_tweaks(src_dir)
 
     print("\nDone. Source tree ready at:", src_dir)
