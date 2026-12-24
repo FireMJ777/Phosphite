@@ -1,20 +1,35 @@
 #!/usr/bin/env python3
-"""Apply the Phosphite overlay on top of ungoogled-chromium."""
+"""Prepare a Chromium source tree and apply the Phosphite overlay.
+
+The preparation follows the upstream ungoogled-chromium platform build
+scripts:
+
+  1. Retrieve the Chromium archive and the platform downloads into one cache.
+  2. Unpack the Chromium source archive.
+  3. Prune binaries and tool folders before the platform downloads are
+     unpacked. Pruning after unpacking deletes the downloaded tools
+     (typescript, LLVM, Rust, Node, ...).
+  4. Apply the ungoogled-chromium patches, then the platform patches.
+  5. Apply domain substitution.
+  6. Unpack the platform downloads (Windows, macOS) and link the tools that
+     Chromium expects.
+  7. Apply the Phosphite runtime defaults and branding.
+  8. Write out/Release/args.gn from the upstream flags and build/args.gn.
+"""
 
 import argparse
 import os
 import platform
+import re
 import shutil
+import stat
 import subprocess
 import sys
-import tarfile
-import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 GH_DOMAIN = ".".join(["github", "com"])
-GCS_DOMAIN = ".".join(["commondatastorage", "googleapis", "com"])
 
 UPSTREAM_REPOS = {
     "windows": f"https://{GH_DOMAIN}/ungoogled-software/ungoogled-chromium-windows.git",
@@ -22,7 +37,7 @@ UPSTREAM_REPOS = {
     "linux": f"https://{GH_DOMAIN}/ungoogled-software/ungoogled-chromium.git",
 }
 
-CHROMIUM_BASE = f"https://{GCS_DOMAIN}/chromium-browser-official"
+OUT_DIR_NAME = "Release"
 
 
 def run(cmd, cwd=None):
@@ -47,83 +62,6 @@ def clone_upstream(target, workdir):
         return dest
     run(["git", "clone", "--depth", "1", "--recurse-submodules", url, str(dest)])
     return dest
-
-
-def get_matching_version(ug_core, cli_version):
-    if cli_version:
-        return cli_version
-    ver_file = ug_core / "chromium_version.txt"
-    if ver_file.exists():
-        ver = ver_file.read_text(encoding="utf-8").strip()
-        print(f"Detected matching Chromium version from upstream: {ver}")
-        return ver
-    raise FileNotFoundError(f"Could not find chromium_version.txt in {ug_core}")
-
-
-def download_chromium(version, workdir):
-    tarball = workdir / f"chromium-{version}-lite.tar.xz"
-    if tarball.exists():
-        print(f"Reusing tarball: {tarball}")
-        return tarball
-    url = f"{CHROMIUM_BASE}/chromium-{version}-lite.tar.xz"
-    print(f"Downloading {url}")
-    urllib.request.urlretrieve(url, tarball)
-    return tarball
-
-
-def _safe_remove(target):
-    """Remove an existing file/dir, clearing read-only flags first (Windows)."""
-    if not target.exists() and not target.is_symlink():
-        return
-    try:
-        os.chmod(target, 0o777)
-    except OSError:
-        pass
-    if target.is_dir() and not target.is_symlink():
-        shutil.rmtree(target, ignore_errors=True)
-    else:
-        try:
-            target.unlink()
-        except FileNotFoundError:
-            pass
-
-
-def extract_chromium(tarball, workdir):
-    src_dir = workdir / "chromium-src"
-    if src_dir.exists() and (src_dir / "BUILD.gn").exists():
-        print(f"Reusing extracted source: {src_dir}")
-        return src_dir
-    if src_dir.exists():
-        shutil.rmtree(src_dir, ignore_errors=True)
-    src_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Extracting {tarball} (this takes a while)...")
-    with tarfile.open(tarball, "r:xz") as tf:
-        for member in tf.getmembers():
-            parts = member.name.split("/", 1)
-            if len(parts) < 2:
-                if member.isdir():
-                    continue
-                rel = member.name
-            else:
-                rel = parts[1]
-            if not rel or rel in (".", ""):
-                continue
-            if ".." in Path(rel).parts:
-                continue
-            target = src_dir / rel
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            # Handle case-insensitive duplicate files (Windows) and read-only files.
-            _safe_remove(target)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            member.name = rel
-            try:
-                tf.extract(member, src_dir, set_attrs=False)
-            except Exception as exc:
-                print(f"Warning: could not extract {rel}: {exc}")
-                continue
-    return src_dir
 
 
 def find_patch_bin(src_dir=None):
@@ -159,26 +97,58 @@ def unique_bases(ug_core, upstream_dir):
     return bases
 
 
-def _find_core_downloads_ini(ug_core):
-    """Find a downloads INI that contains the [chromium] source archive."""
-    for ini in sorted(ug_core.glob("downloads*.ini")):
+def _on_rm_error(func, path, _exc_info):
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+    except OSError:
+        pass
+    func(path)
+
+
+def remove_tree(path):
+    """Remove a file or directory, clearing read-only flags (Windows) first."""
+    if path.is_symlink() or path.is_file():
         try:
-            if "[chromium]" in ini.read_text(encoding="utf-8", errors="ignore"):
-                return ini
+            os.chmod(path, 0o777)
         except OSError:
-            continue
-    return None
+            pass
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path, onerror=_on_rm_error)
 
 
-def _retrieve_and_unpack(downloads_py, ini_files, dl_cache, src_dir):
-    """Use the official downloads.py to fetch and unpack archives."""
-    if not downloads_py.exists() or not ini_files:
-        return
-    for ini in ini_files:
-        print(f"Retrieving dependencies from {ini}...")
-        run([sys.executable, str(downloads_py), "retrieve", "-i", str(ini), "-c", str(dl_cache)])
-    for ini in ini_files:
-        print(f"Unpacking dependencies from {ini}...")
+def replace_symlink(target, link):
+    if link.is_symlink() or link.exists():
+        remove_tree(link)
+    link.symlink_to(target)
+
+
+def macos_host_arch():
+    machine = platform.machine().lower()
+    if machine in ("arm64", "aarch64"):
+        return "arm64"
+    if machine in ("x86_64", "amd64"):
+        return "x86-64"
+    raise RuntimeError(f"Unsupported macOS architecture: {platform.machine()}")
+
+
+def downloads_retrieve(downloads_py, ini_paths, cache_dir):
+    for ini in ini_paths:
+        print(f"Retrieving downloads from {ini} ...")
+        run([
+            sys.executable,
+            str(downloads_py),
+            "retrieve",
+            "-i",
+            str(ini),
+            "-c",
+            str(cache_dir),
+        ])
+
+
+def downloads_unpack(downloads_py, ini_paths, cache_dir, src_dir):
+    for ini in ini_paths:
+        print(f"Unpacking downloads from {ini} ...")
         run([
             sys.executable,
             str(downloads_py),
@@ -186,78 +156,308 @@ def _retrieve_and_unpack(downloads_py, ini_files, dl_cache, src_dir):
             "-i",
             str(ini),
             "-c",
-            str(dl_cache),
+            str(cache_dir),
             str(src_dir),
         ])
 
 
-def run_upstream_steps(ug_core, upstream_dir, src_dir, workdir):
-    """Run downloads, binary pruning, patching, and domain substitution."""
-    bases = unique_bases(ug_core, upstream_dir)
-    src_dir.mkdir(parents=True, exist_ok=True)
+def platform_download_inis(target, upstream_dir):
+    """Return the platform downloads.ini files for the host."""
+    if target == "windows":
+        return [upstream_dir / "downloads.ini"]
+    if target == "macos":
+        arch = macos_host_arch()
+        return [upstream_dir / f"downloads-{arch}.ini"]
+    return []
 
-    dl_cache = workdir / "download-cache"
-    dl_cache.mkdir(parents=True, exist_ok=True)
-    downloads_py = ug_core / "utils" / "downloads.py"
 
-    ini_files = []
-    seen_inis = set()
-    for base in bases:
-        if not base.exists():
-            continue
-        for ini_path in sorted(base.glob("downloads*.ini")):
-            resolved = ini_path.resolve()
-            if resolved in seen_inis:
-                continue
-            seen_inis.add(resolved)
-            ini_files.append(ini_path)
-
-    _retrieve_and_unpack(downloads_py, ini_files, dl_cache, src_dir)
-
+def prune_binaries(ug_core, src_dir):
+    """Prune binaries using the core pruning list (tarball builds)."""
     prune_py = ug_core / "utils" / "prune_binaries.py"
     pruning_list = ug_core / "pruning.list"
-    if not pruning_list.exists():
-        pruning_list = upstream_dir / "pruning.list"
-    if prune_py.exists() and pruning_list.exists():
-        print(f"Pruning binaries using {pruning_list}...")
-        run([sys.executable, str(prune_py), str(src_dir), str(pruning_list)])
+    if not prune_py.exists() or not pruning_list.exists():
+        print("Warning: prune_binaries.py or pruning.list not found; skipping prune.")
+        return
+    print(f"Pruning binaries using {pruning_list} ...")
+    run([sys.executable, str(prune_py), str(src_dir), str(pruning_list)])
 
+
+def apply_upstream_patches(ug_core, upstream_dir, src_dir):
+    """Apply all upstream patch sets in one patches.py call (core first)."""
     patches_py = ug_core / "utils" / "patches.py"
-    patch_bin = find_patch_bin(src_dir)
-    for base in bases:
+    patch_dirs = []
+    for base in unique_bases(ug_core, upstream_dir):
         patch_dir = base / "patches"
-        if patches_py.exists() and patch_dir.exists():
-            print(f"Applying patches from {patch_dir}...")
-            cmd = [sys.executable, str(patches_py), "apply"]
-            if patch_bin:
-                cmd.extend(["--patch-bin", patch_bin])
-            cmd.extend([str(src_dir), str(patch_dir)])
-            run(cmd)
+        if (patch_dir / "series").exists():
+            patch_dirs.append(patch_dir)
+    if not patches_py.exists() or not patch_dirs:
+        print("Warning: patches.py or patch directories not found; skipping patches.")
+        return
+    patch_bin = find_patch_bin(src_dir)
+    cmd = [sys.executable, str(patches_py), "apply"]
+    if patch_bin:
+        cmd.extend(["--patch-bin", patch_bin])
+    cmd.append(str(src_dir))
+    cmd.extend(str(patch_dir) for patch_dir in patch_dirs)
+    run(cmd)
 
+
+def apply_domain_substitution(ug_core, src_dir, workdir):
+    """Apply domain substitution once, using the core lists (tarball builds)."""
     dom_py = ug_core / "utils" / "domain_substitution.py"
-    for base in bases:
-        dom_list = base / "domain_substitution.list"
-        dom_regex = base / "domain_regex.list"
-        if not dom_regex.exists():
-            dom_regex = ug_core / "domain_regex.list"
-        if not (dom_py.exists() and dom_regex.exists() and dom_list.exists()):
+    dom_regex = ug_core / "domain_regex.list"
+    dom_list = ug_core / "domain_substitution.list"
+    if not (dom_py.exists() and dom_regex.exists() and dom_list.exists()):
+        print("Warning: domain substitution files not found; skipping.")
+        return
+    dom_cache = workdir / "dom-substitution-cache.tar.gz"
+    if dom_cache.exists() or dom_cache.is_symlink():
+        dom_cache.unlink()
+    print(f"Applying domain substitution from {dom_list} ...")
+    run([
+        sys.executable,
+        str(dom_py),
+        "apply",
+        "-r",
+        str(dom_regex),
+        "-f",
+        str(dom_list),
+        "-c",
+        str(dom_cache),
+        str(src_dir),
+    ])
+
+
+def prepare_windows_source(src_dir, upstream_dir, downloads_py, cache_dir):
+    """Remove stale tool folders, then unpack the Windows downloads."""
+    for rel in (
+        "third_party/microsoft_dxheaders/src",
+        "third_party/devtools-frontend/src/third_party/esbuild",
+    ):
+        path = src_dir / rel
+        remove_tree(path)
+        path.mkdir(parents=True, exist_ok=True)
+    downloads_unpack(downloads_py, platform_download_inis("windows", upstream_dir), cache_dir, src_dir)
+
+
+def populate_windows_rust_toolchain(src_dir):
+    """Copy the downloaded Rust toolchains into third_party/rust-toolchain."""
+    rust_dst = src_dir / "third_party" / "rust-toolchain"
+    src64 = src_dir / "third_party" / "rust-toolchain-x64"
+    src86 = src_dir / "third_party" / "rust-toolchain-x86"
+    srcarm = src_dir / "third_party" / "rust-toolchain-arm"
+    src64_dev = src_dir / "third_party" / "rust-toolchain-x64-dev"
+    host_is_64_bit = sys.maxsize > 2**32
+    if not src64.exists():
+        print("Warning: third_party/rust-toolchain-x64 not found; skipping Rust setup.")
+        return
+    for rust_src in (src64, src86, srcarm):
+        if not rust_src.exists():
             continue
-        dom_cache = workdir / f"dom-cache-{base.name}.tar.gz"
-        if dom_cache.exists():
-            dom_cache.unlink()
-        print(f"Applying domain substitution from {dom_list}...")
+        for dir_name in ("bin", "lib"):
+            if dir_name == "bin" and host_is_64_bit != (rust_src == src64):
+                continue
+            target_dir = rust_dst / dir_name
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for item in rust_src.glob(f"*/{dir_name}/*"):
+                target = target_dir / item.name
+                if item.is_dir():
+                    shutil.copytree(item, target, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(item, target)
+    if src64_dev.exists():
+        for item in src64_dev.glob("*/lib/*"):
+            if item.is_dir():
+                shutil.copytree(item, rust_dst / "lib" / item.name, dirs_exist_ok=True)
+    rustc = src64 / "rustc" / "bin" / "rustc.exe"
+    if rustc.exists():
+        result = subprocess.run(
+            [str(rustc), "--version"],
+            check=True,
+            stdout=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        (rust_dst / "INSTALLED_VERSION").write_text(result.stdout, encoding="utf-8")
+    else:
+        print("Warning: rustc.exe not found; cannot write INSTALLED_VERSION.")
+
+
+def prepare_macos_source(src_dir, upstream_dir, downloads_py, cache_dir):
+    """Unpack the macOS downloads and create the links Chromium expects."""
+    for rel in (
+        "third_party/llvm-build/Release+Asserts",
+        "third_party/rust-toolchain",
+        "third_party/node/mac",
+        "third_party/node/mac_arm64",
+    ):
+        remove_tree(src_dir / rel)
+    (src_dir / "third_party/llvm-build/Release+Asserts").mkdir(parents=True, exist_ok=True)
+    (src_dir / "third_party/rust-toolchain/crubit/lib/third_party").mkdir(parents=True, exist_ok=True)
+    arch = macos_host_arch()
+    if arch == "arm64":
+        node_dir = src_dir / "third_party/node/mac_arm64/node-darwin-arm64"
+        rust_name = "aarch64-apple-darwin"
+        dawn_go_platform = "mac-arm64"
+    else:
+        node_dir = src_dir / "third_party/node/mac/node-darwin-x64"
+        rust_name = "x86_64-apple-darwin"
+        dawn_go_platform = "mac-amd64"
+    node_dir.mkdir(parents=True, exist_ok=True)
+    downloads_unpack(downloads_py, platform_download_inis("macos", upstream_dir), cache_dir, src_dir)
+    link_macos_rust_toolchain(src_dir, rust_name, dawn_go_platform)
+
+
+def link_macos_rust_toolchain(src_dir, rust_name, dawn_go_platform):
+    rust_dir = src_dir / "third_party" / "rust-toolchain"
+    if not (rust_dir / "rustc").exists():
+        print("Warning: third_party/rust-toolchain/rustc not found; skipping links.")
+        return
+    rust_bin_dir = rust_dir / "bin"
+    rust_bin_dir.mkdir(parents=True, exist_ok=True)
+    (rust_dir / "lib").mkdir(parents=True, exist_ok=True)
+    rust_lib_dir = rust_dir / f"rust-std-{rust_name}" / "lib" / "rustlib" / rust_name / "lib"
+    rustc_lib_dir = rust_dir / "rustc" / "lib" / "rustlib" / rust_name / "lib"
+
+    replace_symlink(rust_dir / "rustc" / "bin" / "rustc", rust_bin_dir / "rustc")
+    replace_symlink(rust_dir / "cargo" / "bin" / "cargo", rust_bin_dir / "cargo")
+    if (rust_dir / "rustfmt-preview").exists():
+        replace_symlink(rust_dir / "rustfmt-preview" / "bin" / "rustfmt", rust_bin_dir / "rustfmt")
+        replace_symlink(rust_dir / "rustc" / "lib", rust_dir / "rustfmt-preview" / "lib")
+    replace_symlink(rust_lib_dir, rustc_lib_dir)
+    replace_symlink(rust_dir / "rustc" / "lib" / "rustlib", rust_dir / "lib" / "rustlib")
+
+    # Add the rustc_private crates from rustc-dev to the host sysroot (Crubit).
+    rustc_dev_lib_dir = rust_dir / "rustc-dev" / "lib" / "rustlib" / rust_name / "lib"
+    if rustc_dev_lib_dir.is_dir():
+        for lib in rustc_dev_lib_dir.iterdir():
+            lib.rename(rust_lib_dir / lib.name)
+    llvm_tools_lib = (
+        rust_dir / "llvm-tools-preview" / "lib" / "rustlib" / rust_name / "lib" / "libLLVM.dylib"
+    )
+    if llvm_tools_lib.exists():
+        llvm_tools_lib.rename(rust_lib_dir / "libLLVM.dylib")
+
+    # Chromium's build expects install_name_tool next to the LLVM binaries.
+    llvm_bin_dir = src_dir / "third_party" / "llvm-build" / "Release+Asserts" / "bin"
+    tool_link = llvm_bin_dir / "install_name_tool"
+    if not tool_link.exists() and not tool_link.is_symlink():
+        tool_link.symlink_to(llvm_bin_dir / "llvm-install-name-tool")
+
+    # Dawn's GN rules need a Go binary in its toolchain directory.
+    go_binary = shutil.which("go")
+    if go_binary is None:
+        print("Warning: Go not found in PATH; install Go (brew install go) before GN gen.")
+        return
+    go_dir = src_dir / "third_party" / "dawn" / "tools" / "golang" / dawn_go_platform / "bin"
+    go_dir.mkdir(parents=True, exist_ok=True)
+    replace_symlink(Path(go_binary), go_dir / "go")
+
+
+def link_macos_esbuild(src_dir, workdir):
+    """Link the Homebrew esbuild npm module into devtools-frontend."""
+    esbuild = shutil.which("esbuild")
+    if not esbuild and Path("/opt/homebrew/bin/esbuild").exists():
+        esbuild = "/opt/homebrew/bin/esbuild"
+    npm = shutil.which("npm")
+    if not esbuild or not npm:
+        print("Warning: esbuild or npm not found; GN gen needs the esbuild module.")
+        return
+    try:
+        version = subprocess.check_output(
+            [esbuild, "--version"], universal_newlines=True
+        ).strip()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"Warning: could not run esbuild: {exc}")
+        return
+    module_root = workdir / "esbuild-node"
+    module_dir = module_root / "node_modules" / "esbuild"
+    installed = None
+    package_json = module_dir / "package.json"
+    if package_json.exists():
+        match = re.search(
+            r'"version"\s*:\s*"([^"]+)"',
+            package_json.read_text(encoding="utf-8", errors="ignore"),
+        )
+        if match:
+            installed = match.group(1)
+    if installed != version:
+        print(f"Installing esbuild@{version} for devtools-frontend ...")
         run([
-            sys.executable,
-            str(dom_py),
-            "apply",
-            "-r",
-            str(dom_regex),
-            "-f",
-            str(dom_list),
-            "-c",
-            str(dom_cache),
-            str(src_dir),
+            npm,
+            "install",
+            "--prefix",
+            str(module_root),
+            "--no-save",
+            "--package-lock=false",
+            "--no-bin-links",
+            "--ignore-scripts",
+            "--omit=optional",
+            "--no-audit",
+            "--no-fund",
+            f"esbuild@{version}",
         ])
+    link = src_dir / "third_party" / "devtools-frontend" / "src" / "node_modules" / "esbuild"
+    replace_symlink(module_dir, link)
+
+
+def _read_flag_file(path):
+    if path.exists():
+        return path.read_text(encoding="utf-8").rstrip() + "\n"
+    print(f"Warning: {path} not found; skipping its flags.")
+    return ""
+
+
+def write_args_gn(target, ug_core, upstream_dir, src_dir):
+    """Write out/Release/args.gn from upstream flags and build/args.gn."""
+    sections = []
+    core_flags = _read_flag_file(ug_core / "flags.gn")
+    if core_flags:
+        sections.append("# ungoogled-chromium flags\n" + core_flags)
+    if target == "windows":
+        sections.append("# Windows flags\n" + _read_flag_file(upstream_dir / "flags.windows.gn"))
+        # Tarball build: no PGO profile and no V8 d8 drumbrake.
+        sections.append("chrome_pgo_phase=0\nv8_enable_drumbrake=false\n")
+    elif target == "macos":
+        sections.append("# macOS flags\n" + _read_flag_file(upstream_dir / "flags.macos.gn"))
+        arch = "arm64" if macos_host_arch() == "arm64" else "x64"
+        sections.append(f'target_cpu = "{arch}"\n')
+    phosphite_flags = _read_flag_file(REPO_ROOT / "build" / "args.gn")
+    if phosphite_flags:
+        sections.append("# Phosphite overlay flags\n" + phosphite_flags)
+    out_dir = src_dir / "out" / OUT_DIR_NAME
+    out_dir.mkdir(parents=True, exist_ok=True)
+    args_file = out_dir / "args.gn"
+    args_file.write_text("\n".join(sections), encoding="utf-8")
+    print(f"Wrote {args_file}")
+
+
+def prepare_source(target, ug_core, upstream_dir, src_dir, workdir):
+    """Retrieve, unpack, prune, patch, and substitute the source tree."""
+    download_cache = workdir / "download-cache"
+    download_cache.mkdir(parents=True, exist_ok=True)
+    downloads_py = ug_core / "utils" / "downloads.py"
+    core_inis = [ug_core / "downloads.ini"]
+    platform_inis = platform_download_inis(target, upstream_dir)
+
+    downloads_retrieve(downloads_py, core_inis + platform_inis, download_cache)
+    downloads_unpack(downloads_py, core_inis, download_cache, src_dir)
+    prune_binaries(ug_core, src_dir)
+
+    # Platform downloads are unpacked after pruning, so the prune step cannot
+    # delete them. Windows patches need the downloaded tools (typescript),
+    # so the Windows downloads go in before patching. macOS unpacks its tools
+    # after substitution, like the upstream macOS build script.
+    if target == "windows":
+        prepare_windows_source(src_dir, upstream_dir, downloads_py, download_cache)
+
+    apply_upstream_patches(ug_core, upstream_dir, src_dir)
+    apply_domain_substitution(ug_core, src_dir, workdir)
+
+    if target == "windows":
+        populate_windows_rust_toolchain(src_dir)
+    elif target == "macos":
+        prepare_macos_source(src_dir, upstream_dir, downloads_py, download_cache)
+        link_macos_esbuild(src_dir, workdir)
 
 
 def _ensure_include(text, include_line):
@@ -301,20 +501,29 @@ def apply_phosphite_tweaks(src_dir):
             print("Patched chrome_browser_main.cc with Phosphite lite defaults.")
         else:
             print("Warning: anchor not found or already patched in chrome_browser_main.cc")
+    else:
+        print("Warning: chrome/browser/chrome_browser_main.cc not found.")
 
     ver_template = src_dir / "components/version_info/version_info_values.h.version"
     if ver_template.exists():
         vtext = ver_template.read_text(encoding="utf-8", errors="ignore")
-        vtext = vtext.replace('PRODUCT_NAME "@PRODUCT_FULLNAME@"', 'PRODUCT_NAME "Phosphite"')
-        vtext = vtext.replace('PRODUCT_SHORT_NAME "@PRODUCT_SHORTNAME@"', 'PRODUCT_SHORT_NAME "Phosphite"')
-        ver_template.write_text(vtext, encoding="utf-8")
-        print("Patched version_info_values.h.version with Phosphite branding.")
+        new_text = vtext.replace(
+            'PRODUCT_NAME "@PRODUCT_FULLNAME@"', 'PRODUCT_NAME "Phosphite"'
+        ).replace(
+            'PRODUCT_SHORT_NAME "@PRODUCT_SHORTNAME@"', 'PRODUCT_SHORT_NAME "Phosphite"'
+        )
+        if new_text != vtext:
+            ver_template.write_text(new_text, encoding="utf-8")
+            print("Patched version_info_values.h.version with Phosphite branding.")
+        else:
+            print("Warning: version_info_values.h.version placeholders not found.")
+    else:
+        print("Warning: components/version_info/version_info_values.h.version not found.")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Apply Phosphite patch overlay")
     parser.add_argument("--target", choices=["windows", "macos", "linux"], default=None)
-    parser.add_argument("--chromium-version", default=None)
     parser.add_argument("--workdir", default=None)
     args = parser.parse_args()
 
@@ -332,25 +541,16 @@ def main():
         print(f"Reusing prepared source tree: {src_dir}")
     else:
         # Start from a clean tree if a previous run was interrupted.
-        if src_dir.exists():
-            shutil.rmtree(src_dir, ignore_errors=True)
-        core_ini = _find_core_downloads_ini(ug_core)
-        if core_ini is not None:
-            # Official downloads.py fetches and unpacks the Chromium archive
-            # (it also handles Windows extraction safely).
-            src_dir.mkdir(parents=True, exist_ok=True)
-        else:
-            # Fallback: fetch and unpack the archive ourselves.
-            version = get_matching_version(ug_core, args.chromium_version)
-            tarball = download_chromium(version, workdir)
-            src_dir = extract_chromium(tarball, workdir)
-
-        run_upstream_steps(ug_core, upstream_dir, src_dir, workdir)
+        remove_tree(src_dir)
+        src_dir.mkdir(parents=True, exist_ok=True)
+        prepare_source(target, ug_core, upstream_dir, src_dir, workdir)
         marker.write_text("ok", encoding="utf-8")
 
     apply_phosphite_tweaks(src_dir)
+    write_args_gn(target, ug_core, upstream_dir, src_dir)
 
     print("\nDone. Source tree ready at:", src_dir)
+    print(f"GN args written to: {src_dir / 'out' / OUT_DIR_NAME / 'args.gn'}")
 
 
 if __name__ == "__main__":
