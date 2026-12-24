@@ -179,7 +179,16 @@ def prune_binaries(ug_core, src_dir):
         print("Warning: prune_binaries.py or pruning.list not found; skipping prune.")
         return
     print(f"Pruning binaries using {pruning_list} ...")
-    run([sys.executable, str(prune_py), str(src_dir), str(pruning_list)])
+    # Do not prune the contingent test folders. On Windows the keep list in
+    # prune_binaries.py does not match because paths use backslashes. That
+    # deletes v8/test/torque/test-torque.tq, and ninja then fails at build time.
+    run([
+        sys.executable,
+        str(prune_py),
+        "--keep-contingent-paths",
+        str(src_dir),
+        str(pruning_list),
+    ])
 
 
 def apply_upstream_patches(ug_core, upstream_dir, src_dir):
